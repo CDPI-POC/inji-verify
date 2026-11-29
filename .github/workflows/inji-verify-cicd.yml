@@ -1,0 +1,173 @@
+name: Inji Verify CI CD
+
+on:
+  push:
+    branches:
+      - CD_Pipeline
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Deploy the built images to injiverify?'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inji-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOCKERHUB_USER: sjkarthik
+  SERVICE_IMAGE: sjkarthik/inji-verify-service
+  UI_IMAGE: sjkarthik/inji-verify-ui
+  K8S_NAMESPACE: injiverify
+
+jobs:
+  build-service:
+    name: CI - Verify Service (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build and test backend
+        run: mvn -B -ntp -pl verify-service -am clean package
+      - name: Upload backend JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-service-jar
+          path: verify-service/target/verify-service-*.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  build-ui:
+    name: CI - Verify UI (Node 18)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: verify-ui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: verify-ui/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run UI tests
+        run: CI=true npm test -- --watch=false --runInBand
+      - name: Compile UI
+        run: CI=false npm run build
+
+  publish-images:
+    name: CD - Build and publish Docker Hub images
+    runs-on: ubuntu-latest
+    needs: [build-service, build-ui]
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Download backend JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: verify-service-jar
+          path: verify-service/target
+      - name: Docker tag
+        id: meta
+        shell: bash
+        run: echo "tag=CD_Pipeline-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push Verify Service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./verify-service
+          file: ./verify-service/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.SERVICE_IMAGE }}:${{ steps.meta.outputs.tag }}
+            ${{ env.SERVICE_IMAGE }}:CD_Pipeline
+          build-args: |
+            SOURCE=${{ github.repository }}
+            COMMIT_HASH=${{ github.sha }}
+            COMMIT_ID=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_number }}
+      - name: Push Verify UI
+        uses: docker/build-push-action@v6
+        with:
+          context: ./verify-ui
+          file: ./verify-ui/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.UI_IMAGE }}:${{ steps.meta.outputs.tag }}
+            ${{ env.UI_IMAGE }}:CD_Pipeline
+          build-args: |
+            SOURCE=${{ github.repository }}
+            COMMIT_HASH=${{ github.sha }}
+            COMMIT_ID=${{ github.run_id }}
+            BUILD_TIME=${{ github.run_number }}
+
+  deploy:
+    name: CD - Deploy to injiverify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
+    needs: publish-images
+    runs-on: [self-hosted, linux, rke2-deploy]
+    environment: injiverify
+    timeout-minutes: 20
+    steps:
+      - name: Validate cluster and deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl config current-context
+          kubectl get namespace "$K8S_NAMESPACE"
+          kubectl auth can-i patch deployments -n "$K8S_NAMESPACE" | grep -qx yes
+          for deployment in inji-verify-service inji-verify-ui; do
+            kubectl get deployment "$deployment" -n "$K8S_NAMESPACE" >/dev/null
+          done
+          kubectl get deploy -n "$K8S_NAMESPACE" -o custom-columns='NAME:.metadata.name,CONTAINERS:.spec.template.spec.containers[*].name,IMAGE:.spec.template.spec.containers[*].image'
+      - name: Deploy backend and UI with rollback on failure
+        shell: bash
+        env:
+          TAG: ${{ needs.publish-images.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NS="$K8S_NAMESPACE"
+          SVC_DEP=inji-verify-service
+          UI_DEP=inji-verify-ui
+          SVC_CONTAINER=$(kubectl get deploy "$SVC_DEP" -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].name}')
+          UI_CONTAINER=$(kubectl get deploy "$UI_DEP" -n "$NS" -o jsonpath='{.spec.template.spec.containers[0].name}')
+          echo "Backend container: $SVC_CONTAINER; UI container: $UI_CONTAINER"
+          # This assumes the application container is the first container.
+          kubectl set image "deployment/$SVC_DEP" "$SVC_CONTAINER=$SERVICE_IMAGE:$TAG" -n "$NS"
+          if ! kubectl rollout status "deployment/$SVC_DEP" -n "$NS" --timeout=600s; then
+            kubectl rollout undo "deployment/$SVC_DEP" -n "$NS"
+            exit 1
+          fi
+          kubectl set image "deployment/$UI_DEP" "$UI_CONTAINER=$UI_IMAGE:$TAG" -n "$NS"
+          if ! kubectl rollout status "deployment/$UI_DEP" -n "$NS" --timeout=600s; then
+            kubectl rollout undo "deployment/$UI_DEP" -n "$NS"
+            kubectl rollout undo "deployment/$SVC_DEP" -n "$NS"
+            exit 1
+          fi
+          kubectl get deployments -n "$NS"
+          kubectl get pods -n "$NS" -o wide
