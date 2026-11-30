@@ -158,7 +158,7 @@ jobs:
 
   deploy:
     name: CD - Deploy to injiverify
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/CD_Pipeline' }}
+    if: ${{ github.ref == 'refs/heads/CD_Pipeline' }}
     needs: publish-images
     runs-on: [self-hosted, Linux, X64, rke2-deploy]
     environment: injiverify
